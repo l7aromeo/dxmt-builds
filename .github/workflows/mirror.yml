@@ -1,0 +1,194 @@
+# Copies DXMT's clang CI builds into this repository's releases, unchanged,
+# so Cuvee can download recent DXMT commits without a GitHub sign-in.
+#
+# Each release is one DXMT CI run, tagged run-<run id> and titled
+# dxmt-<short sha>, holding exactly the two zips DXMT's API serves for its
+# clang artifacts, byte for byte. GitHub then lists the same SHA-256 for this
+# copy as DXMT's CI lists for its own, which is what Cuvee checks before it
+# offers a build.
+name: Mirror DXMT builds
+
+on:
+  # DXMT pushes a few times a week; every 30 minutes keeps a new build no
+  # more than half an hour behind, and a run with nothing new makes one
+  # call to DXMT.
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+# Two runs must never mirror the same build at once.
+concurrency:
+  group: mirror-dxmt
+  cancel-in-progress: false
+
+permissions:
+  # Releases of this repository.
+  contents: write
+  # Re-enabling this workflow, see the last step.
+  actions: write
+
+env:
+  DXMT_REPO: 3Shain/dxmt
+  DXMT_WORKFLOW: ci.yml
+  # The artifacts Cuvee installs: the clang builds, the only ones with D3D12.
+  ARTIFACT_X86_64: clang-release-x86_64-windows-cross
+  ARTIFACT_X86: clang-release-x86-windows-cross
+  # Builds kept here, more than the three Cuvee offers, so a build stays
+  # downloadable for a while after it leaves Cuvee's list.
+  KEEP: "6"
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Mirror the builds not here yet
+        env:
+          # Fine-grained, read-only access to public repositories: enough to
+          # download another repository's artifacts, nothing more.
+          DXMT_TOKEN: ${{ secrets.DXMT_READ_TOKEN }}
+          # Writes this repository's releases.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dxmt() {
+            curl --fail --silent --show-error --location \
+              --header "Accept: application/vnd.github+json" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              --header "Authorization: Bearer ${DXMT_TOKEN}" \
+              "https://api.github.com$1"
+          }
+          work=$(mktemp -d)
+
+          # This repository's run-* releases, drafts included (only a
+          # signed-in caller sees drafts): "<tag> <id> <draft>" per line.
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.tag_name | test("^run-[0-9]+$")) | "\(.tag_name) \(.id) \(.draft)"' \
+            >"${work}/here"
+
+          runs=$(dxmt "/repos/${DXMT_REPO}/actions/workflows/${DXMT_WORKFLOW}/runs?branch=main&event=push&status=success&per_page=${KEEP}")
+          if [ -z "$(jq -r '.workflow_runs[0].id // empty' <<<"$runs")" ]; then
+            echo "::error::DXMT lists no successful run on main."
+            exit 1
+          fi
+
+          jq -c '.workflow_runs[]' <<<"$runs" | while read -r run; do
+            id=$(jq -r '.id' <<<"$run")
+            sha=$(jq -r '.head_sha' <<<"$run")
+            tag="run-${id}"
+            existing=$(awk -v tag="$tag" '$1 == tag' "${work}/here")
+            if [ -n "$existing" ]; then
+              read -r _ release_id draft <<<"$existing"
+              if [ "$draft" = "false" ]; then
+                continue
+              fi
+              # A draft is what a run that stopped half-way leaves; it is
+              # invisible to anonymous callers, so Cuvee never saw it.
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+              echo "${tag}: removed a draft an earlier run left."
+            fi
+
+            artifacts=$(dxmt "/repos/${DXMT_REPO}/actions/runs/${id}/artifacts?per_page=100")
+            files=()
+            : >"${work}/${tag}.digests"
+            for name in "$ARTIFACT_X86_64" "$ARTIFACT_X86"; do
+              artifact=$(jq -c --arg name "$name" '[.artifacts[] | select(.name == $name)][0] // empty' <<<"$artifacts")
+              if [ -z "$artifact" ]; then
+                echo "::error::Run ${id} has no ${name}."
+                exit 1
+              fi
+              if [ "$(jq -r '.expired' <<<"$artifact")" = "true" ]; then
+                echo "${tag}: ${name} expired on DXMT's side; skipped."
+                continue 2
+              fi
+              digest=$(jq -r '.digest // empty' <<<"$artifact")
+              if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+                echo "::error::DXMT lists no SHA-256 for ${name} of run ${id}."
+                exit 1
+              fi
+              file="${work}/${name}.zip"
+              # curl drops the Authorization header on the redirect to
+              # another host, so the token goes to api.github.com only.
+              dxmt "/repos/${DXMT_REPO}/actions/artifacts/$(jq -r '.id' <<<"$artifact")/zip" >"$file"
+              got="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+              if [ "$got" != "$digest" ]; then
+                echo "::error::${name} of run ${id} is not the file DXMT's CI lists."
+                exit 1
+              fi
+              files+=("$file")
+              echo "${name}.zip ${digest}" >>"${work}/${tag}.digests"
+            done
+
+            notes="${work}/${tag}.md"
+            {
+              echo "DXMT's own CI build of [\`${sha:0:7}\`](https://github.com/${DXMT_REPO}/commit/${sha}), unchanged:"
+              echo "the clang x86_64 and x86 artifacts of [run ${id}](https://github.com/${DXMT_REPO}/actions/runs/${id})."
+              echo
+              echo "DXMT is free software under the GNU LGPL 2.1; its source for this build is"
+              echo "that commit: https://github.com/${DXMT_REPO}/tree/${sha}"
+            } >"$notes"
+
+            # A draft first: nobody sees it until both files are in and
+            # checked, so a run that stops half-way publishes nothing.
+            release_id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="$tag" \
+              -f name="dxmt-${sha:0:7}" \
+              -F body=@"$notes" \
+              -F draft=true \
+              --jq '.id')
+            for file in "${files[@]}"; do
+              curl --fail --silent --show-error \
+                --header "Authorization: Bearer ${GH_TOKEN}" \
+                --header "Content-Type: application/zip" \
+                --data-binary @"$file" \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=$(basename "$file")" \
+                >/dev/null
+            done
+
+            # GitHub's digest of each uploaded copy must be DXMT's, and the
+            # draft must hold those two files and nothing else.
+            draft=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}")
+            while read -r file digest; do
+              mine=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .digest' <<<"$draft")
+              if [ "$mine" != "$digest" ]; then
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+                echo "::error::GitHub's digest of ${file} is not DXMT's; the draft was removed."
+                exit 1
+              fi
+            done <"${work}/${tag}.digests"
+            if [ "$(jq '.assets | length' <<<"$draft")" != "2" ]; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+              echo "::error::The draft of ${tag} does not hold exactly two files; removed."
+              exit 1
+            fi
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false >/dev/null
+            rm -f "${files[@]}"
+            echo "${tag}: mirrored."
+          done
+
+      - name: Keep the newest builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.tag_name | test("^run-[0-9]+$")) | select(.draft | not) | .tag_name' \
+            | sort -t- -k2 -n -r | tail -n +"$((KEEP + 1))" \
+            | while read -r tag; do
+                gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+                echo "${tag}: removed, older than the newest ${KEEP}."
+              done
+
+      # In a public repository GitHub disables scheduled workflows after 60
+      # days without repository activity:
+      # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/disable-and-enable-workflows
+      # Releases this workflow makes may not count. GitHub documents this
+      # call (PUT .../actions/workflows/{file}/enable) but not whether it
+      # restarts the 60 days; that it does is reported by people who keep
+      # schedules alive this way, not by GitHub. A commit by someone with
+      # write access is the documented way to reactivate a disabled one.
+      - name: Keep the schedule alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/mirror.yml/enable"
