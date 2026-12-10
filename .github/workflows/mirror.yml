@@ -2,8 +2,9 @@
 # so Cuvee can download recent DXMT commits without a GitHub sign-in.
 #
 # Each release is one DXMT CI run, tagged run-<run id> and titled
-# dxmt-<short sha>, holding exactly the two zips DXMT's API serves for its
-# clang artifacts, byte for byte. GitHub then lists the same SHA-256 for this
+# dxmt-<short sha>, holding the zips DXMT's API serves for its clang
+# artifacts, byte for byte: always the x86_64 and x86 ones, and the arm64ec
+# one when the run has it. GitHub then lists the same SHA-256 for this
 # copy as DXMT's CI lists for its own, which is what Cuvee checks before it
 # offers a build.
 name: Mirror DXMT builds
@@ -33,6 +34,11 @@ env:
   # The artifacts Cuvee installs: the clang builds, the only ones with D3D12.
   ARTIFACT_X86_64: clang-release-x86_64-windows-cross
   ARTIFACT_X86: clang-release-x86-windows-cross
+  # The arm64 side, for CrossOver's arm64 bottles: aarch64-windows and
+  # aarch64-unix, as DXMT's own package job combines them. Copied when the
+  # run has it; a run without it is still mirrored, as runs from before
+  # DXMT built it are.
+  ARTIFACT_ARM64EC: clang-release-arm64ec-windows-cross
   # Builds kept here, more than the three Cuvee offers, so a build stays
   # downloadable for a while after it leaves Cuvee's list.
   KEEP: "6"
@@ -91,13 +97,22 @@ jobs:
             artifacts=$(dxmt "/repos/${DXMT_REPO}/actions/runs/${id}/artifacts?per_page=100")
             files=()
             : >"${work}/${tag}.digests"
-            for name in "$ARTIFACT_X86_64" "$ARTIFACT_X86"; do
+            copied=()
+            for name in "$ARTIFACT_X86_64" "$ARTIFACT_X86" "$ARTIFACT_ARM64EC"; do
               artifact=$(jq -c --arg name "$name" '[.artifacts[] | select(.name == $name)][0] // empty' <<<"$artifacts")
               if [ -z "$artifact" ]; then
+                if [ "$name" = "$ARTIFACT_ARM64EC" ]; then
+                  echo "${tag}: run ${id} has no ${name}; mirrored without it."
+                  continue
+                fi
                 echo "::error::Run ${id} has no ${name}."
                 exit 1
               fi
               if [ "$(jq -r '.expired' <<<"$artifact")" = "true" ]; then
+                if [ "$name" = "$ARTIFACT_ARM64EC" ]; then
+                  echo "${tag}: ${name} expired on DXMT's side; mirrored without it."
+                  continue
+                fi
                 echo "${tag}: ${name} expired on DXMT's side; skipped."
                 continue 2
               fi
@@ -116,19 +131,20 @@ jobs:
                 exit 1
               fi
               files+=("$file")
+              copied+=("${name#clang-release-}")
               echo "${name}.zip ${digest}" >>"${work}/${tag}.digests"
             done
 
             notes="${work}/${tag}.md"
             {
               echo "DXMT's own CI build of [\`${sha:0:7}\`](https://github.com/${DXMT_REPO}/commit/${sha}), unchanged:"
-              echo "the clang x86_64 and x86 artifacts of [run ${id}](https://github.com/${DXMT_REPO}/actions/runs/${id})."
+              echo "the clang artifacts of [run ${id}](https://github.com/${DXMT_REPO}/actions/runs/${id}): ${copied[*]}."
               echo
               echo "DXMT is free software under the GNU LGPL 2.1; its source for this build is"
               echo "that commit: https://github.com/${DXMT_REPO}/tree/${sha}"
             } >"$notes"
 
-            # A draft first: nobody sees it until both files are in and
+            # A draft first: nobody sees it until every file is in and
             # checked, so a run that stops half-way publishes nothing.
             release_id=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
               -f tag_name="$tag" \
@@ -146,7 +162,7 @@ jobs:
             done
 
             # GitHub's digest of each uploaded copy must be DXMT's, and the
-            # draft must hold those two files and nothing else.
+            # draft must hold those files and nothing else.
             draft=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}")
             while read -r file digest; do
               mine=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .digest' <<<"$draft")
@@ -156,9 +172,9 @@ jobs:
                 exit 1
               fi
             done <"${work}/${tag}.digests"
-            if [ "$(jq '.assets | length' <<<"$draft")" != "2" ]; then
+            if [ "$(jq '.assets | length' <<<"$draft")" != "${#files[@]}" ]; then
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${release_id}"
-              echo "::error::The draft of ${tag} does not hold exactly two files; removed."
+              echo "::error::The draft of ${tag} does not hold exactly ${#files[@]} files; removed."
               exit 1
             fi
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F draft=false >/dev/null

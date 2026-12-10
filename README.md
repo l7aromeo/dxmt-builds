@@ -12,9 +12,12 @@ newest builds:
 
 - tagged `run-<run id>`, the id of DXMT's CI run;
 - titled `dxmt-<short commit>`, the commit it was built from;
-- holding exactly two files, `clang-release-x86_64-windows-cross.zip` and
-  `clang-release-x86-windows-cross.zip`, byte for byte the files DXMT's CI
-  lists for that run.
+- holding `clang-release-x86_64-windows-cross.zip` and
+  `clang-release-x86-windows-cross.zip`, plus
+  `clang-release-arm64ec-windows-cross.zip` when the run built it (the arm64
+  side, for CrossOver's arm64 bottles), byte for byte the files DXMT's CI
+  lists for that run. Releases made before the mirror copied the arm64 build
+  hold the first two only.
 
 Nothing is built or changed here. The [workflow](.github/workflows/mirror.yml)
 checks DXMT every 30 minutes, downloads the builds it does not hold yet,
