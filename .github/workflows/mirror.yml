@@ -6,7 +6,9 @@
 # artifacts, byte for byte: always the x86_64 and x86 ones, and the arm64ec
 # one when the run has it. GitHub then lists the same SHA-256 for this
 # copy as DXMT's CI lists for its own, which is what Cuvee checks before it
-# offers a build.
+# offers a build. A release published without the arm64ec zip, as those
+# made before this workflow copied it, gets it added while DXMT still
+# keeps it.
 name: Mirror DXMT builds
 
 on:
@@ -66,10 +68,94 @@ jobs:
           }
           work=$(mktemp -d)
 
+          # A release's notes: the DXMT commit and run it copies, the
+          # artifacts it holds, and where their source is.
+          write_notes() {
+            local file=$1 sha=$2 id=$3
+            shift 3
+            {
+              echo "DXMT's own CI build of [\`${sha:0:7}\`](https://github.com/${DXMT_REPO}/commit/${sha}), unchanged:"
+              echo "the clang artifacts of [run ${id}](https://github.com/${DXMT_REPO}/actions/runs/${id}): $*."
+              echo
+              echo "DXMT is free software under the GNU LGPL 2.1; its source for this build is"
+              echo "that commit: https://github.com/${DXMT_REPO}/tree/${sha}"
+            } >"$file"
+          }
+
+          # Adds DXMT's arm64ec zip to a release published without it,
+          # checked against DXMT's digest before and after the upload. An
+          # upload GitHub does not list with that digest is deleted and the
+          # run fails, so a file that differs never stays.
+          fill_in_arm64ec() {
+            local tag=$1 id=$2 sha=$3 release_id=$4
+            local file="${work}/${ARTIFACT_ARM64EC}.zip" name="${ARTIFACT_ARM64EC}.zip"
+            local artifacts artifact digest got asset_id release asset stale
+            artifacts=$(dxmt "/repos/${DXMT_REPO}/actions/runs/${id}/artifacts?per_page=100")
+            artifact=$(jq -c --arg name "$ARTIFACT_ARM64EC" '[.artifacts[] | select(.name == $name)][0] // empty' <<<"$artifacts")
+            if [ -z "$artifact" ]; then
+              echo "${tag}: run ${id} has no ${ARTIFACT_ARM64EC}; left as it is."
+              return
+            fi
+            if [ "$(jq -r '.expired' <<<"$artifact")" = "true" ]; then
+              echo "${tag}: ${ARTIFACT_ARM64EC} expired on DXMT's side; left as it is."
+              return
+            fi
+            digest=$(jq -r '.digest // empty' <<<"$artifact")
+            # Unverifiable, not broken: the release stays as it is, as Cuvee
+            # then offers the build for Intel only, and the other releases
+            # are still filled in.
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::warning::DXMT lists no SHA-256 for ${ARTIFACT_ARM64EC} of run ${id}; ${tag} left as it is."
+              return
+            fi
+            dxmt "/repos/${DXMT_REPO}/actions/artifacts/$(jq -r '.id' <<<"$artifact")/zip" >"$file"
+            got="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if [ "$got" != "$digest" ]; then
+              echo "::error::${ARTIFACT_ARM64EC} of run ${id} is not the file DXMT's CI lists."
+              exit 1
+            fi
+            # An upload an earlier run left unfinished holds the name.
+            stale=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
+              --jq ".assets[] | select(.name == \"${name}\") | .id")
+            for asset_id in $stale; do
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+              echo "${tag}: removed an unfinished ${name}."
+            done
+            # A failed upload ends the run here; what it left is not
+            # "uploaded", so the next run removes it above and tries again.
+            curl --fail --silent --show-error \
+              --header "Authorization: Bearer ${GH_TOKEN}" \
+              --header "Content-Type: application/zip" \
+              --data-binary @"$file" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?name=${name}" \
+              >/dev/null
+            rm -f "$file"
+            # The file as GitHub now lists it, its id included, so the copy
+            # removed is the one checked.
+            release=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}")
+            asset=$(jq -c --arg name "$name" '[.assets[] | select(.name == $name)][0] // empty' <<<"$release")
+            asset_id=$(jq -r '.id // empty' <<<"$asset")
+            if [[ ! "$asset_id" =~ ^[0-9]+$ ]]; then
+              echo "::error::GitHub lists no ${name} in ${tag} after the upload."
+              exit 1
+            fi
+            if [ "$(jq -r '"\(.state) \(.digest)"' <<<"$asset")" != "uploaded ${digest}" ]; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+              echo "::error::GitHub's copy of ${name} in ${tag} is not DXMT's; it was removed."
+              exit 1
+            fi
+            write_notes "${work}/${tag}.md" "$sha" "$id" \
+              "${ARTIFACT_X86_64#clang-release-}" "${ARTIFACT_X86#clang-release-}" "${ARTIFACT_ARM64EC#clang-release-}"
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${release_id}" -F body=@"${work}/${tag}.md" >/dev/null
+            echo "${tag}: ${name} added."
+          }
+
           # This repository's run-* releases, drafts included (only a
-          # signed-in caller sees drafts): "<tag> <id> <draft>" per line.
+          # signed-in caller sees drafts): "<tag> <id> <draft> <arm64ec>"
+          # per line, <arm64ec> being the state of its arm64ec zip, or none.
           gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq '.[] | select(.tag_name | test("^run-[0-9]+$")) | "\(.tag_name) \(.id) \(.draft)"' \
+            --jq '.[] | select(.tag_name | test("^run-[0-9]+$"))
+              | "\(.tag_name) \(.id) \(.draft) \([.assets[] | select(.name == env.ARTIFACT_ARM64EC + ".zip") | .state][0] // "none")"' \
             >"${work}/here"
 
           runs=$(dxmt "/repos/${DXMT_REPO}/actions/workflows/${DXMT_WORKFLOW}/runs?branch=main&event=push&status=success&per_page=${KEEP}")
@@ -84,8 +170,11 @@ jobs:
             tag="run-${id}"
             existing=$(awk -v tag="$tag" '$1 == tag' "${work}/here")
             if [ -n "$existing" ]; then
-              read -r _ release_id draft <<<"$existing"
+              read -r _ release_id draft arm64ec <<<"$existing"
               if [ "$draft" = "false" ]; then
+                if [ "$arm64ec" != "uploaded" ]; then
+                  fill_in_arm64ec "$tag" "$id" "$sha" "$release_id"
+                fi
                 continue
               fi
               # A draft is what a run that stopped half-way leaves; it is
@@ -136,13 +225,7 @@ jobs:
             done
 
             notes="${work}/${tag}.md"
-            {
-              echo "DXMT's own CI build of [\`${sha:0:7}\`](https://github.com/${DXMT_REPO}/commit/${sha}), unchanged:"
-              echo "the clang artifacts of [run ${id}](https://github.com/${DXMT_REPO}/actions/runs/${id}): ${copied[*]}."
-              echo
-              echo "DXMT is free software under the GNU LGPL 2.1; its source for this build is"
-              echo "that commit: https://github.com/${DXMT_REPO}/tree/${sha}"
-            } >"$notes"
+            write_notes "$notes" "$sha" "$id" "${copied[@]}"
 
             # A draft first: nobody sees it until every file is in and
             # checked, so a run that stops half-way publishes nothing.

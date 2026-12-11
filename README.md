@@ -16,13 +16,15 @@ newest builds:
   `clang-release-x86-windows-cross.zip`, plus
   `clang-release-arm64ec-windows-cross.zip` when the run built it (the arm64
   side, for CrossOver's arm64 bottles), byte for byte the files DXMT's CI
-  lists for that run. Releases made before the mirror copied the arm64 build
-  hold the first two only.
+  lists for that run. A release published without the arm64 build gets it
+  added while DXMT still keeps it; once DXMT's copy expires, the release
+  stays with the first two.
 
 Nothing is built or changed here. The [workflow](.github/workflows/mirror.yml)
 checks DXMT every 30 minutes, downloads the builds it does not hold yet,
 and publishes a release only after GitHub's SHA-256 of each copy matches
-the one DXMT's CI lists. Cuvee checks the same digests against DXMT's own
+the one DXMT's CI lists; an arm64 build added later is checked the same
+way and removed if it differs. Cuvee checks the same digests against DXMT's own
 list before it offers a build, so a file that differs is never offered.
 
 ## Licence
