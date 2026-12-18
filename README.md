@@ -21,8 +21,10 @@ newest builds:
   stays with the first two.
 
 Nothing is built or changed here. The [workflow](.github/workflows/mirror.yml)
-checks DXMT every 30 minutes, downloads the builds it does not hold yet,
-and publishes a release only after GitHub's SHA-256 of each copy matches
+checks DXMT on a schedule (asked for every 30 minutes; GitHub starts
+scheduled runs hours apart, so a new build can take up to a day), downloads
+the builds it does not hold yet, and publishes a release only after
+GitHub's SHA-256 of each copy matches
 the one DXMT's CI lists; an arm64 build added later is checked the same
 way and removed if it differs. Cuvee checks the same digests against DXMT's own
 list before it offers a build, so a file that differs is never offered.
